@@ -172,7 +172,7 @@ function drawTopHud(ctx, state) {
   ctx.textAlign = 'center';
   ctx.fillStyle = isBossWave ? '#ff8fa3' : PALETTE.brass;
   ctx.font = '700 13px "Trebuchet MS", "Segoe UI", sans-serif';
-  ctx.fillText(isBossWave ? 'BOSS WAVE' : 'CURRENT', 1141, 27);
+  ctx.fillText(isBossWave ? 'BOSS' : 'CURRENT', 1141, 27);
 
   ctx.fillStyle = PALETTE.hudText;
   ctx.font = '800 30px "Trebuchet MS", "Segoe UI", sans-serif';
