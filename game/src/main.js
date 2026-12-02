@@ -1,30 +1,30 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
-//
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { stageShot } from './shots.js';
+// Entry point, fixed 1/60 s simulation loop, screen transitions, and ?shot= screenshot mode.
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
+import { BEST_KEY, PLAYER_CFG, STEP } from './config.js';
+import { createAudio } from './audio.js';
+import { resolveCollisions } from './collision.js';
+import { createWorld, updatePlayerAndEnvironment } from './entities.js';
+import { SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './hud.js';
+import { createInput } from './input.js';
+import { createRenderer } from './render.js';
+import { createRng } from './rng.js';
+import { stageShot } from './shots.js';
+import { createWaveDirector } from './waves.js';
+
+const MAX_FRAME_SECONDS = 0.25;
 
 const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
+const shotName = params.get('shot');
 const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+const seed = Number.isInteger(seedParam) ? seedParam : 1;
 
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
+const statusEl = document.getElementById('status');
+const rng = createRng(seed);
+const world = createWorld(rng);
 const renderer = createRenderer(canvas);
 
-function readBest() {
+function readBestScore() {
   try {
     return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
   } catch {
@@ -32,103 +32,133 @@ function readBest() {
   }
 }
 
-function saveBest(value) {
+function saveBestScore(value) {
   try {
-    window.localStorage.setItem(BEST_KEY, String(value));
+    window.localStorage.setItem(BEST_KEY, String(Math.floor(value)));
   } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
+    // Ignore storage denial in private contexts.
   }
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
+function runScreenshotMode(name) {
+  const staged = stageShot(name, world, rng);
   let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
+  function paintTwice() {
+    renderer.draw(world.state, staged.screen, staged.best);
     painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
+    if (painted < 2) {
+      requestAnimationFrame(paintTwice);
+    } else {
+      window.__shotReady = true;
+    }
   }
-  requestAnimationFrame(paint);
+  requestAnimationFrame(paintTwice);
 }
 
-function runGame() {
+function runInteractiveGame() {
   const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
+  const audio = createAudio();
+  const director = createWaveDirector(rng);
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
+  let screen = SCREEN_TITLE;
+  let best = readBestScore();
+  let accumulator = 0;
+  let lastTime = performance.now();
+
+  function announce(msg) {
+    statusEl.textContent = msg;
   }
 
-  function startGame() {
+  function startRun() {
+    audio.unlock();
     world.reset();
+    director.reset();
     accumulator = 0;
     screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
+    announce(`Wave 1 begun. ${PLAYER_CFG.startLives} lives.`);
   }
 
-  function endGame() {
+  function endRun() {
     screen = SCREEN_OVER;
+    audio.playGameOver();
     if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
+      best = Math.floor(world.state.score);
+      saveBestScore(best);
     }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
+    announce(`Game over. Final score ${Math.floor(world.state.score)}. Best ${best}.`);
   }
 
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-    }
-  }
-
-  function step() {
+  function stepFixed(inputState) {
     if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
+      updatePlayerAndEnvironment(world.state, inputState, STEP, rng, null, true);
       return;
     }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
+
+    if (world.state.hitStop > 0) {
+      world.state.hitStop = Math.max(0, world.state.hitStop - STEP);
+      world.state.shake = Math.max(0, world.state.shake - STEP * 20);
+      return;
+    }
+
+    updatePlayerAndEnvironment(world.state, inputState, STEP, rng, audio, false);
+    director.updateWaves(world.state, STEP, audio);
+    director.updateEnemies(world.state, STEP, audio);
+    const outcome = resolveCollisions(world.state, STEP, rng, audio);
+    if (outcome.gameOver) {
+      endRun();
+    } else if (outcome.playerHit) {
+      announce(`Hit! ${world.state.player.lives} lives remaining.`);
+    }
   }
 
   function frame(now) {
     requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
+    const elapsed = Math.min((now - lastTime) / 1000, MAX_FRAME_SECONDS);
+    lastTime = now;
+    accumulator += elapsed;
+
+    const inputState = input.readState();
+    if (inputState.firing || inputState.dashPressed || inputState.confirmPressed) {
+      audio.unlock();
+    }
+    if (inputState.mutePressed) {
+      const nowMuted = audio.toggleMute();
+      announce(nowMuted ? 'Audio muted.' : 'Audio enabled.');
+    }
+
+    if (inputState.confirmPressed && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) {
+      startRun();
+    } else if (inputState.pausePressed && screen === SCREEN_PLAY) {
+      screen = SCREEN_PAUSED;
+      announce('Game paused.');
+    } else if ((inputState.pausePressed || inputState.confirmPressed) && screen === SCREEN_PAUSED) {
+      screen = SCREEN_PLAY;
+      announce('Game resumed.');
+    }
+
     if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
       while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
+        stepFixed(inputState);
         accumulator -= STEP;
+        inputState.dashPressed = false;
       }
     } else {
       accumulator = 0;
     }
+
     renderer.draw(world.state, screen, best);
   }
 
-  // Leaving the tab pauses a running game rather than letting blocks fall unseen.
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && screen === SCREEN_PLAY) {
       screen = SCREEN_PAUSED;
-      announce('Paused.');
+      announce('Game paused.');
     }
   });
 
-  announce('Block Dodger. Press Space or click to start.');
+  announce('LANTERNFALL ready. Press Enter to relight Ember Row.');
   requestAnimationFrame(frame);
 }
 
-if (shot) runShot(shot);
-else runGame();
+if (shotName) runScreenshotMode(shotName);
+else runInteractiveGame();

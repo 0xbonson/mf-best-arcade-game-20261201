@@ -1,79 +1,227 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one plays the real rules forward from a
-// fresh world for a fixed number of steps, steered by a simple autopilot (look ahead each way the
-// paddle could move, keep clear of blocks, chase the lowest coin when that is safe), so the frame
-// is what a short game really looks like and the same seed always gives the same frame.
-import { FIELD, PLAYER, STEP } from './config.js';
-import { EVENT_OVER, KIND_BLOCK } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// Deterministic ?shot=title|cover|boss|gameover scene staging using the real simulation and autopilot.
 
-const START_SECONDS = 5;
-const PLAY_SECONDS = 26;
-const END_LIMIT_SECONDS = 600;
-/**
- * How far ahead, in seconds, the autopilot checks each way it could move: the play scene's pilot
- * looks well ahead and keeps all its lives; the end scene's looks only a moment ahead, so it is
- * caught out once the blocks speed up, as a hurried player is.
- */
-const HORIZON_PLAY = 0.7;
-const HORIZON_END = 0.25;
-const SAMPLE = 1 / 30;
-const DIRECTIONS = [0, -1, 1];
-/** Extra room, each side, it keeps between the paddle and a block. */
-const MARGIN = 10;
+import { ARENA, STEP } from './config.js';
+import { resolveCollisions } from './collision.js';
+import { updatePlayerAndEnvironment } from './entities.js';
+import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './hud.js';
+import { createWaveDirector } from './waves.js';
 
-/** Seconds until moving in `direction` (-1, 0, 1) runs the paddle into a block; Infinity when it never does. */
-function timeToHit(state, direction, horizon) {
+function autopilotInput(state, mode, options = {}) {
   const player = state.player;
-  for (let t = SAMPLE; t <= horizon; t += SAMPLE) {
-    const x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * t));
-    for (let index = 0; index < state.items.length; index += 1) {
-      const item = state.items[index];
-      if (!item.active || item.kind !== KIND_BLOCK) continue;
-      const y = item.y + item.speed * t;
-      if (y + item.height > player.y && y < player.y + player.height && item.x < x + player.width + MARGIN && item.x + item.width > x - MARGIN) return t;
+  const reckless = mode === 'reckless';
+  const forceDash = mode === 'forceDash';
+  const avoidExtraLives = options.avoidExtraLives ?? false;
+  const leaveEmbers = options.leaveEmbers ?? false;
+
+  // Pick nearest threat / priority target to shoot at
+  let aimTarget = null;
+  let bestEnemyDist = Infinity;
+  for (let i = 0; i < state.enemies.length; i += 1) {
+    const e = state.enemies[i];
+    const d = Math.hypot(e.x - player.x, e.y - player.y);
+    if (d < bestEnemyDist) {
+      bestEnemyDist = d;
+      aimTarget = e;
     }
   }
-  return Infinity;
-}
+  const aimX = aimTarget ? aimTarget.x + aimTarget.vx * 0.12 : ARENA.width * 0.5;
+  const aimY = aimTarget ? aimTarget.y + aimTarget.vy * 0.12 : ARENA.height * 0.35;
 
-/** Of the safe ways to move, the one toward the lowest coin (or the centre); else the one that is hit last. */
-function autopilot(state, horizon) {
-  const player = state.player;
-  let coin = null;
-  for (let index = 0; index < state.items.length; index += 1) {
-    const item = state.items[index];
-    if (item.active && item.kind !== KIND_BLOCK && (coin === null || item.y > coin.y)) coin = item;
-  }
-  const target = coin === null ? FIELD.width / 2 : coin.x + coin.width / 2;
-  const centre = player.x + player.width / 2;
-  const wanted = target > centre + 8 ? 1 : target < centre - 8 ? -1 : 0;
-  let best = wanted;
-  let bestTime = timeToHit(state, wanted, horizon);
-  for (let index = 0; index < DIRECTIONS.length && bestTime !== Infinity; index += 1) {
-    const time = timeToHit(state, DIRECTIONS[index], horizon);
-    if (time > bestTime) {
-      bestTime = time;
-      best = DIRECTIONS[index];
+  // Steering: repel from enemies & enemy bullets, attract toward safe pickups/embers and center
+  let steerX = (ARENA.width * 0.5 - player.x) * 0.0028;
+  let steerY = ((ARENA.top + ARENA.bottom) * 0.5 - player.y) * 0.0028;
+
+  if (!reckless) {
+    const dangerR = 185;
+    for (let i = 0; i < state.enemies.length; i += 1) {
+      const e = state.enemies[i];
+      const dx = player.x - e.x;
+      const dy = player.y - e.y;
+      const d = Math.hypot(dx, dy) || 1;
+      const threshold = dangerR + e.radius;
+      if (d < threshold) {
+        const push = Math.pow((threshold - d) / threshold, 1.5) * 4.5;
+        steerX += (dx / d) * push;
+        steerY += (dy / d) * push;
+      }
     }
+
+    for (let i = 0; i < state.projectiles.length; i += 1) {
+      const p = state.projectiles[i];
+      if (p.owner !== 'enemy') continue;
+      const dx = player.x - p.x;
+      const dy = player.y - p.y;
+      const d = Math.hypot(dx, dy) || 1;
+      if (d < 145) {
+        const push = ((145 - d) / 145) * 5.0;
+        steerX += (dx / d) * push;
+        steerY += (dy / d) * push;
+      }
+    }
+
+    // Orbit gently so wisps and boss bolts miss
+    if (aimTarget && bestEnemyDist > 170 && bestEnemyDist < 420) {
+      const tx = -(aimTarget.y - player.y) / (bestEnemyDist || 1);
+      const ty = (aimTarget.x - player.x) / (bestEnemyDist || 1);
+      steerX += tx * 0.95;
+      steerY += ty * 0.95;
+    }
+
+    // Chase pickups first, then embers if safe
+    let goal = null;
+    let goalDist = Infinity;
+    for (let i = 0; i < state.pickups.length; i += 1) {
+      const pk = state.pickups[i];
+      if (avoidExtraLives && pk.kind === 'oil' && player.lives >= 3) continue;
+      const d = Math.hypot(pk.x - player.x, pk.y - player.y);
+      if (d < goalDist) {
+        goalDist = d;
+        goal = pk;
+      }
+    }
+    if (!goal && !leaveEmbers && bestEnemyDist > 130) {
+      for (let i = 0; i < state.embers.length; i += 1) {
+        const em = state.embers[i];
+        const d = Math.hypot(em.x - player.x, em.y - player.y);
+        if (d < 220 && d < goalDist) {
+          goalDist = d;
+          goal = em;
+        }
+      }
+    }
+    if (goal) {
+      const gx = goal.x - player.x;
+      const gy = goal.y - player.y;
+      const gd = Math.hypot(gx, gy) || 1;
+      steerX += (gx / gd) * 1.35;
+      steerY += (gy / gd) * 1.35;
+    }
+  } else if (aimTarget) {
+    // Reckless mode walks straight into threats so game over occurs naturally
+    steerX = aimTarget.x - player.x;
+    steerY = aimTarget.y - player.y;
   }
-  return best;
+
+  // Keep inside curb margin
+  if (player.x < ARENA.left + 90) steerX += 2.2;
+  if (player.x > ARENA.right - 90) steerX -= 2.2;
+  if (player.y < ARENA.top + 85) steerY += 2.2;
+  if (player.y > ARENA.bottom - 85) steerY -= 2.2;
+
+  const mag = Math.hypot(steerX, steerY) || 1;
+  const moveX = steerX / mag;
+  const moveY = steerY / mag;
+
+  const needDash =
+    forceDash ||
+    (!reckless && bestEnemyDist < 85 && player.dashCooldown <= 0);
+
+  return {
+    moveX,
+    moveY,
+    aimX,
+    aimY,
+    firing: !reckless && state.enemies.length > 0,
+    dashPressed: needDash,
+    confirmPressed: false,
+    pausePressed: false,
+    mutePressed: false,
+  };
 }
 
-/**
- * Set `world` to the named scene (start, play or end; any other name is start) and return the
- * screen to draw over it and the best score to show.
- */
-export function stageShot(name, world) {
+function stepSim(world, director, inputState, rng) {
+  const state = world.state;
+  updatePlayerAndEnvironment(state, inputState, STEP, rng, null, false);
+  director.updateWaves(state, STEP, null);
+  director.updateEnemies(state, STEP, null);
+  return resolveCollisions(state, STEP, rng, null);
+}
+
+export function stageShot(name, world, rng) {
+  const director = createWaveDirector(rng);
   world.reset();
-  if (name !== 'play' && name !== 'end') {
-    for (let index = 0; index < START_SECONDS / STEP; index += 1) world.step(STEP, 0, true);
-    return { screen: SCREEN_TITLE, best: 0 };
+  director.reset();
+
+  if (name === 'title') {
+    for (let i = 0; i < 150; i += 1) {
+      updatePlayerAndEnvironment(world.state, autopilotInput(world.state, 'safe'), STEP, rng, null, true);
+    }
+    return { screen: SCREEN_TITLE, best: 18450 };
   }
-  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
-  const horizon = name === 'end' ? HORIZON_END : HORIZON_PLAY;
-  for (let index = 0; index < limit / STEP; index += 1) {
-    if (world.step(STEP, autopilot(world.state, horizon), false) & EVENT_OVER) break;
+
+  if (name === 'cover') {
+    let fightingFrames = 0;
+    const maxFrames = 60 * 140;
+    for (let f = 0; f < maxFrames; f += 1) {
+      const inWave4 = world.state.wave === 4 && world.state.wavePhase === 'fighting';
+      const inputState = autopilotInput(world.state, 'safe', {
+        avoidExtraLives: true,
+        leaveEmbers: inWave4,
+      });
+      const res = stepSim(world, director, inputState, rng);
+      if (res.gameOver) break;
+      if (inWave4) {
+        fightingFrames += 1;
+        const playerProjs = world.state.projectiles.filter((p) => p.owner === 'player');
+        if (
+          fightingFrames >= 120 &&
+          world.state.enemies.length >= 4 &&
+          playerProjs.length >= 3 &&
+          world.state.embers.length >= 3
+        ) {
+          break;
+        }
+        if (
+          fightingFrames >= 200 &&
+          world.state.enemies.length >= 3 &&
+          playerProjs.length >= 2 &&
+          world.state.embers.length >= 1
+        ) {
+          break;
+        }
+      }
+    }
+    return { screen: SCREEN_PLAY, best: world.state.score };
   }
-  const over = world.state.lives === 0;
-  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+
+  if (name === 'boss') {
+    let bossFightFrames = 0;
+    const maxFrames = 60 * 240;
+    for (let f = 0; f < maxFrames; f += 1) {
+      const inBoss = world.state.wave >= 8 && world.state.wavePhase === 'fighting';
+      const boss = world.state.enemies.find((e) => e.type === 'boss');
+      const triggerDash = inBoss && boss && boss.phase === 2 && world.state.player.dashCooldown <= 0 && bossFightFrames > 310;
+      const mode = triggerDash ? 'forceDash' : 'safe';
+      const res = stepSim(world, director, autopilotInput(world.state, mode, { leaveEmbers: inBoss && bossFightFrames > 260 }), rng);
+      if (res.gameOver) break;
+      if (inBoss) {
+        bossFightFrames += 1;
+        const enemyProjs = world.state.projectiles.filter((p) => p.owner === 'enemy');
+        const playerProjs = world.state.projectiles.filter((p) => p.owner === 'player');
+        if (
+          boss &&
+          boss.phase === 2 &&
+          world.state.player.trail.length >= 8 &&
+          enemyProjs.length >= 6 &&
+          playerProjs.length >= 1 &&
+          world.state.enemies.length >= 4
+        ) {
+          break;
+        }
+      }
+    }
+    return { screen: SCREEN_PLAY, best: world.state.score };
+  }
+
+  if (name === 'gameover') {
+    const maxFrames = 60 * 220;
+    for (let f = 0; f < maxFrames; f += 1) {
+      const reckless = world.state.wave >= 6;
+      const res = stepSim(world, director, autopilotInput(world.state, reckless ? 'reckless' : 'safe'), rng);
+      if (res.gameOver) break;
+    }
+    return { screen: SCREEN_OVER, best: Math.max(world.state.score, Math.round(world.state.score * 1.35)) };
+  }
+
+  return { screen: SCREEN_TITLE, best: 0 };
 }
